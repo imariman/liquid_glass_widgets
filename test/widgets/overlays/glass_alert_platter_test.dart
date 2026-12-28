@@ -1859,14 +1859,17 @@ void main() {
         await tester.pump();
         expect(focusNode.hasFocus, isTrue);
 
-        // Shift+Escape is ignored.
+        // Shift+Escape is ignored and must not be swallowed.
         await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        expect(
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape),
+          isFalse,
+        );
         await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
         await tester.pump();
         expect(cancels, 0);
 
-        // Active IME composition ignores Escape.
+        // Active IME composition ignores Escape without swallowing it.
         tester.testTextInput.updateEditingValue(
           const TextEditingValue(
             text: 'nihon',
@@ -1875,11 +1878,14 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        expect(
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape),
+          isFalse,
+        );
         await tester.pump();
         expect(cancels, 0);
 
-        // Once composition finishes, Escape triggers cancel.
+        // Once composition finishes, Escape triggers cancel and consumes key.
         tester.testTextInput.updateEditingValue(
           const TextEditingValue(
             text: '日本',
@@ -1887,7 +1893,10 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        expect(
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape),
+          isTrue,
+        );
         await tester.pump();
         expect(cancels, 1);
       });
@@ -2015,10 +2024,10 @@ void main() {
         expect(find.text('Confirm Exit'), findsOneWidget);
 
         // First Escape starts the exit animation; second Escape mid-exit must
-        // be ignored so Detail Page is never popped.
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        // be ignored (not swallowed) so Detail Page is never popped.
+        expect(await tester.sendKeyEvent(LogicalKeyboardKey.escape), isTrue);
         await tester.pump(const Duration(milliseconds: 30));
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        expect(await tester.sendKeyEvent(LogicalKeyboardKey.escape), isFalse);
         await tester.pumpAndSettle();
 
         expect(cancels, 1);
@@ -2141,6 +2150,142 @@ void main() {
         expect(cancel1, 0);
         expect(cancel2, 0);
       });
+
+      testWidgets(
+          'DismissIntent action isEnabled reflects covered route, modifiers, and IME, and Shift+Escape still reaches ancestor shortcuts during IME composition',
+          (tester) async {
+        final textController = TextEditingController();
+        final textFocus = FocusNode();
+        addTearDown(textController.dispose);
+        addTearDown(textFocus.dispose);
+
+        var outerShiftEscapes = 0;
+        var innerCancels = 0;
+        BuildContext? dialog1Ctx;
+
+        await tester.pumpWidget(
+          Shortcuts(
+            shortcuts: const <ShortcutActivator, Intent>{
+              SingleActivator(LogicalKeyboardKey.escape, shift: true):
+                  _TestShiftEscapeIntent(),
+            },
+            child: Actions(
+              actions: <Type, Action<Intent>>{
+                _TestShiftEscapeIntent: CallbackAction<_TestShiftEscapeIntent>(
+                  onInvoke: (_) {
+                    outerShiftEscapes++;
+                    return null;
+                  },
+                ),
+              },
+              child: CupertinoApp(
+                home: Builder(
+                  builder: (homeContext) => CupertinoPageScaffold(
+                    child: Center(
+                      child: CupertinoButton(
+                        onPressed: () {
+                          GlassDialog.show<void>(
+                            context: homeContext,
+                            barrierDismissible: false,
+                            title: 'First Dialog',
+                            content: Builder(
+                              builder: (ctx) {
+                                dialog1Ctx = ctx;
+                                return CupertinoTextField(
+                                  controller: textController,
+                                  focusNode: textFocus,
+                                );
+                              },
+                            ),
+                            actions: [
+                              GlassDialogAction(
+                                label: 'Cancel',
+                                isCancel: true,
+                                onPressed: () => innerCancels++,
+                              ),
+                              GlassDialogAction(
+                                label: 'Push Second',
+                                onPressed: () {
+                                  GlassDialog.show<void>(
+                                    context: homeContext,
+                                    title: 'Second Dialog',
+                                    actions: [
+                                      GlassDialogAction(
+                                        label: 'Close',
+                                        isCancel: true,
+                                        onPressed: () =>
+                                            Navigator.of(homeContext).pop(),
+                                      ),
+                                    ],
+                                  );
+                                },
+                              ),
+                            ],
+                          );
+                        },
+                        child: const Text('Open First'),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open First'));
+        await tester.pumpAndSettle();
+        expect(dialog1Ctx, isNotNull);
+
+        // Uncovered & idle: DismissIntent action is enabled.
+        final dismissAction = Actions.maybeFind<DismissIntent>(dialog1Ctx!)!;
+        expect(dismissAction.isEnabled(const DismissIntent()), isTrue);
+
+        // Active IME composition: isEnabled is false, and Shift+Escape still
+        // reaches the ancestor shortcut.
+        textFocus.requestFocus();
+        await tester.pump();
+        textController.value = const TextEditingValue(
+          text: 'nihon',
+          selection: TextSelection.collapsed(offset: 5),
+          composing: TextRange(start: 0, end: 5),
+        );
+        await tester.pump();
+        expect(dismissAction.isEnabled(const DismissIntent()), isFalse);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        final handledShiftEsc =
+            await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pump();
+        expect(handledShiftEsc, isTrue);
+        expect(outerShiftEscapes, 1);
+        expect(innerCancels, 0);
+
+        // Clear IME composition -> enabled again.
+        textController.value = const TextEditingValue(
+          text: 'nihon',
+          selection: TextSelection.collapsed(offset: 5),
+        );
+        await tester.pump();
+        expect(dismissAction.isEnabled(const DismissIntent()), isTrue);
+
+        // Cover First Dialog with Second Dialog -> First Dialog's action
+        // becomes disabled (route is no longer current).
+        await tester.tap(find.text('Push Second'));
+        await tester.pumpAndSettle();
+        expect(find.text('Second Dialog'), findsOneWidget);
+        expect(dismissAction.isEnabled(const DismissIntent()), isFalse);
+
+        // Dismiss Second Dialog -> First Dialog's action is enabled again.
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
+        expect(dismissAction.isEnabled(const DismissIntent()), isTrue);
+      });
     });
   });
+}
+
+class _TestShiftEscapeIntent extends Intent {
+  const _TestShiftEscapeIntent();
 }
