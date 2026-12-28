@@ -1,5 +1,5 @@
-import 'package:flutter/foundation.dart' show VoidCallback;
-import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart';
 
 /// The [GlassLargeTitleController.collapseProgress] at or above which the
 /// navigation title hands over from the large title to the inline bar title
@@ -106,14 +106,45 @@ bool resetLargeTitleInlineVisible(Object controller, double progress) {
   return next;
 }
 
+/// Internal per-controller set of currently mounted [GlassLargeTitle] state
+/// objects so [GlassLargeTitleController] does not expose internal attachment
+/// queries on the frozen 1.x public API.
+final Expando<Set<Object>> _attachedTitlesState =
+    Expando<Set<Object>>('largeTitleAttachedTitles');
+
+/// Returns whether at least one [GlassLargeTitle] is currently mounted for
+/// [controller].
+bool hasLargeTitleAttached(Object controller) =>
+    _attachedTitlesState[controller]?.isNotEmpty ?? false;
+
+/// Registers [owner] as an attached [GlassLargeTitle] for [controller].
+///
+/// Returns `true` when attachment transitioned from none (`0`) to at least one.
+bool attachLargeTitle(Object controller, Object owner) {
+  final titles = _attachedTitlesState[controller] ??= <Object>{};
+  final wasAttached = titles.isNotEmpty;
+  titles.add(owner);
+  return !wasAttached;
+}
+
+/// Unregisters [owner] as an attached [GlassLargeTitle] for [controller].
+///
+/// Returns `true` when attachment transitioned to none (`0`).
+bool detachLargeTitle(Object controller, Object owner) {
+  final titles = _attachedTitlesState[controller];
+  if (titles == null || !titles.remove(owner)) return false;
+  return titles.isEmpty;
+}
+
 /// Internal per-controller synchronous attachment/reset listeners used by
-/// [GlassAppBar] so [GlassLargeTitleController] does not expose internal
-/// coordination hooks on the frozen 1.x public API.
+/// [GlassAppBar] and [VerticalBarTitleRow] so [GlassLargeTitleController] does
+/// not expose internal coordination hooks on the frozen 1.x public API.
 final Expando<List<VoidCallback>> _attachmentListenersState =
     Expando<List<VoidCallback>>('largeTitleAttachmentListeners');
 
-/// Internal monotonic counter incremented whenever a fresh [ScrollPosition]
-/// attaches and resets [GlassLargeTitleController.collapseProgress].
+/// Internal monotonic counter incremented whenever a sole [ScrollPosition]
+/// attaches or remains after a multi-position detach and snaps
+/// [GlassLargeTitleController.collapseProgress].
 final Expando<int> _resetEpochState = Expando<int>('largeTitleResetEpoch');
 
 /// Registers a synchronous attachment/reset listener for [controller].
@@ -154,6 +185,96 @@ int bumpLargeTitleResetEpoch(Object controller) {
 /// Releases all internal handover state associated with [controller].
 void disposeLargeTitleHandoverState(Object controller) {
   _inlineVisibleState[controller] = null;
+  _attachedTitlesState[controller] = null;
   _attachmentListenersState[controller] = null;
   _resetEpochState[controller] = null;
+}
+
+/// Internal builder that rebuilds whenever a [GlassLargeTitleController]
+/// notifies scroll/search listeners OR its [GlassLargeTitle] attachment/reset
+/// state changes.
+///
+/// Attachment and reset callbacks often fire during `initState`, `deactivate`,
+/// or `finalizeTree` (`persistentCallbacks` / `midFrameMicrotasks`). In those
+/// phases the rebuild is coalesced into a single post-frame callback rather
+/// than calling `setState` during build. Accepting a nullable [controller]
+/// lets callers such as [GlassScaffold] keep the element tree stable across
+/// `null ↔ non-null` posture transitions without remounting [child].
+class LargeTitleChromeBuilder extends StatefulWidget {
+  /// Creates a builder subscribed to [controller] when non-null.
+  const LargeTitleChromeBuilder({
+    super.key,
+    required this.controller,
+    required this.builder,
+    this.child,
+  });
+
+  /// The [GlassLargeTitleController] to observe, or `null` when none is active.
+  final Listenable? controller;
+
+  /// Called on build and whenever [controller] notifies or attachment changes.
+  final TransitionBuilder builder;
+
+  /// Optional static child forwarded to [builder].
+  final Widget? child;
+
+  @override
+  State<LargeTitleChromeBuilder> createState() =>
+      _LargeTitleChromeBuilderState();
+}
+
+class _LargeTitleChromeBuilderState extends State<LargeTitleChromeBuilder> {
+  bool _rebuildScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscribe(widget.controller);
+  }
+
+  @override
+  void didUpdateWidget(LargeTitleChromeBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      _unsubscribe(oldWidget.controller);
+      _subscribe(widget.controller);
+    }
+  }
+
+  @override
+  void dispose() {
+    _unsubscribe(widget.controller);
+    super.dispose();
+  }
+
+  void _subscribe(Listenable? controller) {
+    if (controller == null) return;
+    controller.addListener(_onSignal);
+    addLargeTitleAttachmentListener(controller, _onSignal);
+  }
+
+  void _unsubscribe(Listenable? controller) {
+    if (controller == null) return;
+    controller.removeListener(_onSignal);
+    removeLargeTitleAttachmentListener(controller, _onSignal);
+  }
+
+  void _onSignal() {
+    if (!mounted) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      if (_rebuildScheduled) return;
+      _rebuildScheduled = true;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        _rebuildScheduled = false;
+        if (mounted) setState(() {});
+      });
+    } else {
+      setState(() {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, widget.child);
 }

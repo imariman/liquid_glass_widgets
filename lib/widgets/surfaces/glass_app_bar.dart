@@ -829,6 +829,7 @@ class _LargeTitleInlineRevealState extends State<_LargeTitleInlineReveal>
   late int _seenResetEpoch;
   late final AnimationController _anim;
   bool _reduceMotion = false;
+  bool _snapScheduled = false;
 
   @override
   void initState() {
@@ -868,11 +869,9 @@ class _LargeTitleInlineRevealState extends State<_LargeTitleInlineReveal>
         widget.controller,
         widget.controller.collapseProgress,
       );
-      if (next != _visible) {
-        _visible = next;
-        _anim.stop();
-        _anim.value = next ? 1.0 : 0.0;
-      }
+      _visible = next;
+      _anim.stop();
+      _anim.value = next ? 1.0 : 0.0;
     }
   }
 
@@ -887,21 +886,36 @@ class _LargeTitleInlineRevealState extends State<_LargeTitleInlineReveal>
   void _onAttachmentChanged() {
     if (!mounted) return;
     if (widget.controller.showInlineTitleWhenDetached &&
-        !widget.controller.hasAttachedTitle &&
+        !hasLargeTitleAttached(widget.controller) &&
         _anim.isAnimating) {
       // Stop the spring ticker immediately so it never ticks invisibly while
-      // the detached override is showing the inline title at full opacity.
+      // the detached override is showing the inline title at full opacity,
+      // then snap _anim.value to rest so re-attaching later cannot resume
+      // stale mid-flight values.
       _anim.stop();
-      final phase = SchedulerBinding.instance.schedulerPhase;
-      if (phase == SchedulerPhase.persistentCallbacks ||
-          phase == SchedulerPhase.midFrameMicrotasks) {
-        SchedulerBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_anim.isAnimating) {
-            _anim.value = _visible ? 1.0 : 0.0;
-          }
-        });
-      } else {
-        _anim.value = _visible ? 1.0 : 0.0;
+      _scheduleAnimSnapToRest();
+    }
+  }
+
+  void _scheduleAnimSnapToRest() {
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      if (_snapScheduled) return;
+      _snapScheduled = true;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        _snapScheduled = false;
+        if (!mounted || _anim.isAnimating) return;
+        final rest = _visible ? 1.0 : 0.0;
+        if (_anim.value != rest) {
+          _anim.value = rest;
+        }
+      });
+    } else {
+      if (_anim.isAnimating) return;
+      final rest = _visible ? 1.0 : 0.0;
+      if (_anim.value != rest) {
+        _anim.value = rest;
       }
     }
   }
@@ -912,6 +926,21 @@ class _LargeTitleInlineRevealState extends State<_LargeTitleInlineReveal>
       widget.controller.collapseProgress,
     );
     final currentEpoch = largeTitleResetEpoch(widget.controller);
+    if (widget.controller.showInlineTitleWhenDetached &&
+        !hasLargeTitleAttached(widget.controller)) {
+      final wasAnimating = _anim.isAnimating;
+      if (wasAnimating) _anim.stop();
+      final changed =
+          currentEpoch != _seenResetEpoch || next != _visible || wasAnimating;
+      _seenResetEpoch = currentEpoch;
+      _visible = next;
+      final rest = next ? 1.0 : 0.0;
+      if (_anim.value != rest) {
+        _anim.value = rest;
+      }
+      if (changed && mounted) setState(() {});
+      return;
+    }
     if (currentEpoch != _seenResetEpoch) {
       _seenResetEpoch = currentEpoch;
       _visible = next;
@@ -1130,13 +1159,24 @@ class _RenderLargeTitleInlineGate extends RenderProxyBox {
   }
 
   void _onAttachmentChanged() {
+    if (_isDetached) {
+      // Snap cached mid-spring fields to rest so re-attaching later without a
+      // rebuild never exposes frozen mid-flight opacity, offset, or blur.
+      final restVisible = _hasPendingReset
+          ? isLargeTitleInlineVisible(_controller, _controller.collapseProgress)
+          : _visible;
+      _opacity = restVisible ? 1.0 : 0.0;
+      _offsetY = 0.0;
+      _blurSigma = 0.0;
+    }
     markNeedsCompositingBitsUpdate();
     markNeedsPaint();
     markNeedsSemanticsUpdate();
   }
 
   bool get _isDetached =>
-      _controller.showInlineTitleWhenDetached && !_controller.hasAttachedTitle;
+      _controller.showInlineTitleWhenDetached &&
+      !hasLargeTitleAttached(_controller);
 
   bool get _hasPendingReset =>
       largeTitleResetEpoch(_controller) != _syncedResetEpoch;
@@ -1164,15 +1204,21 @@ class _RenderLargeTitleInlineGate extends RenderProxyBox {
   double get _effectiveBlurSigma =>
       (_isDetached || _hasPendingReset) ? 0.0 : _blurSigma;
 
+  int get _alpha =>
+      _isDetached ? 255 : (_effectiveOpacity * 255.0).round().clamp(0, 255);
+
   bool get _needsEffectLayers {
     if (_isDetached || _hasPendingReset) return false;
-    final alpha = (_effectiveOpacity * 255.0).round().clamp(0, 255);
+    final alpha = _alpha;
     if (alpha <= 0) return false;
     return alpha < 255 || _effectiveBlurSigma > largeTitleInlineBlurThreshold;
   }
 
   @override
   bool get alwaysNeedsCompositing => _needsEffectLayers;
+
+  @override
+  bool paintsChild(RenderObject child) => _alpha > 0;
 
   @override
   void paint(PaintingContext context, Offset offset) {
@@ -1184,7 +1230,7 @@ class _RenderLargeTitleInlineGate extends RenderProxyBox {
       context.paintChild(child, offset);
       return;
     }
-    final alpha = (_effectiveOpacity * 255.0).round().clamp(0, 255);
+    final alpha = _alpha;
     if (alpha <= 0) {
       _opacityLayer.layer = null;
       _filterLayer.layer = null;
@@ -1224,7 +1270,7 @@ class _RenderLargeTitleInlineGate extends RenderProxyBox {
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    if (!_isDetached && _effectiveOpacity <= 0.0) return false;
+    if (_alpha <= 0) return false;
     return super.hitTest(result, position: position);
   }
 
