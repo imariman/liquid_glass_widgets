@@ -514,9 +514,14 @@ class _GlassFocusRegionState extends State<GlassFocusRegion> {
 
     if (oldWidget.enabled != widget.enabled ||
         oldWidget.canRequestFocus != widget.canRequestFocus) {
+      final keepHoverOnFocusable = _pointerInside &&
+          widget.enabled &&
+          FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
       _syncHover(
         forceReset: (oldWidget.enabled && !widget.enabled) ||
-            (!oldWidget.canRequestFocus && widget.canRequestFocus),
+            (!oldWidget.canRequestFocus &&
+                widget.canRequestFocus &&
+                !keepHoverOnFocusable),
       );
     }
   }
@@ -688,7 +693,11 @@ class _GlassFocusRegionState extends State<GlassFocusRegion> {
               ? SystemMouseCursors.click
               : SystemMouseCursors.basic,
           onShowFocusHighlight: (v) => _isFocusedNotifier.value = v,
-          onShowHoverHighlight: (v) => _isHoveredNotifier.value = v,
+          onShowHoverHighlight: (isHovered) {
+            if (widget.canRequestFocus) {
+              _isHoveredNotifier.value = isHovered;
+            }
+          },
           child: ValueListenableBuilder<bool>(
             valueListenable: _isFocusedNotifier,
             builder: (context, isFocused, child) =>
