@@ -316,48 +316,11 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
     );
   }
 
-  static bool _listsAlmostEqual(List<double> a, List<double> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if ((a[i] - b[i]).abs() > 0.01) return false;
-    }
-    return true;
-  }
-
-  static bool _iconChanged(Widget? a, Widget? b) {
-    if (identical(a, b)) return false;
-    if (a == null || b == null) return true;
-    if (a.runtimeType != b.runtimeType || a.key != b.key) return true;
-    if (a is Icon && b is Icon) {
-      return a.icon != b.icon || a.size != b.size;
-    }
-    return true;
-  }
-
-  static bool _tabsContentChanged(
-    List<GlassSegment> oldTabs,
-    List<GlassSegment> newTabs,
-  ) {
-    if (oldTabs.length != newTabs.length) return true;
-    for (var i = 0; i < oldTabs.length; i++) {
-      final a = oldTabs[i];
-      final b = newTabs[i];
-      if (a.label != b.label ||
-          a.id != b.id ||
-          a.semanticLabel != b.semanticLabel ||
-          a.enabled != b.enabled ||
-          _iconChanged(a.icon, b.icon)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   void _measureTabs({bool onlyIfChanged = false}) {
     if (!mounted || _morphing) return;
     double offset = 0;
-    List<double> widths = [];
-    List<double> offsets = [];
+    final List<double> widths = [];
+    final List<double> offsets = [];
     bool allMeasured = true;
     final dividerWidth = widget.dividerSettings?.thickness ?? 0.0;
     for (int i = 0; i < _tabKeys.length; i++) {
@@ -375,28 +338,36 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       }
     }
     if (allMeasured) {
-      if (onlyIfChanged &&
-          _listsAlmostEqual(_tabWidths, widths) &&
-          _listsAlmostEqual(_tabOffsets, offsets)) {
+      if (widths.isEmpty) return;
+      if (onlyIfChanged && _geometryMatches(widths, offsets)) {
         return;
       }
       final int? selIdx = widget.selectedIndex?.clamp(0, widths.length - 1);
+      final animateInPlace = onlyIfChanged && _tabWidths.isNotEmpty;
       setState(() {
         _tabWidths = widths;
         _tabOffsets = offsets;
-        // Snap indicator to the selected tab after (re)measure; the epoch
-        // makes the rendered pill jump with the springs instead of
-        // animating in from stale geometry. This is also the handoff that
-        // releases a morph's anchor — by now spring-position minus scroll
-        // equals the anchor, so the switch is pixel-invisible.
-        _indicatorEpoch++;
-        _morphSettling = false;
-        if (selIdx != null) {
-          _indOffsetSpring.setValue(offsets[selIdx]);
-          _indWidthSpring.setValue(widths[selIdx]);
-        } else {
-          _indOffsetSpring.setValue(0);
-          _indWidthSpring.setValue(0);
+        if (!_isDragging) {
+          if (selIdx == null) {
+            _indicatorEpoch++;
+            _morphSettling = false;
+            _indOffsetSpring.setValue(0);
+            _indWidthSpring.setValue(0);
+          } else if (animateInPlace) {
+            _morphSettling = false;
+            _indOffsetSpring.animateTo(offsets[selIdx]);
+            _indWidthSpring.animateTo(widths[selIdx]);
+          } else {
+            // Snap indicator to the selected tab after (re)measure; the epoch
+            // makes the rendered pill jump with the springs instead of
+            // animating in from stale geometry. This is also the handoff that
+            // releases a morph's anchor — by now spring-position minus scroll
+            // equals the anchor, so the switch is pixel-invisible.
+            _indicatorEpoch++;
+            _morphSettling = false;
+            _indOffsetSpring.setValue(offsets[selIdx]);
+            _indWidthSpring.setValue(widths[selIdx]);
+          }
         }
       });
       // A selection outside the viewport comes into view without animation:
@@ -405,14 +376,65 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       // (with [SegmentSelectionAlignment.minimal] this no-ops when the
       // selection is already on screen; [SegmentSelectionAlignment.center]
       // seats it centered).
-      if (selIdx != null) {
-        _scrollToEnsureVisible(selIdx, animated: false);
+      if (!_isDragging && selIdx != null) {
+        if (animateInPlace) {
+          _seatSelection(selIdx);
+        } else {
+          _scrollToEnsureVisible(selIdx, animated: false);
+        }
       }
     } else {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _measureTabs(onlyIfChanged: onlyIfChanged),
       );
     }
+  }
+
+  bool _geometryMatches(List<double> widths, List<double> offsets) {
+    if (_tabWidths.length != widths.length ||
+        _tabOffsets.length != offsets.length) {
+      return false;
+    }
+    for (int i = 0; i < widths.length; i++) {
+      if ((_tabWidths[i] - widths[i]).abs() > 0.5 ||
+          (_tabOffsets[i] - offsets[i]).abs() > 0.5) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _iconsMayDiffer(Widget? a, Widget? b) {
+    if (identical(a, b)) return false;
+    if (a == null || b == null) return true;
+    if (a is Icon && b is Icon) {
+      return a.icon != b.icon || a.size != b.size;
+    }
+    return true;
+  }
+
+  static bool _tabsMayNeedRemeasure(
+    ScrollableSegmentContent oldWidget,
+    ScrollableSegmentContent newWidget,
+  ) {
+    if (oldWidget.labelPadding != newWidget.labelPadding ||
+        oldWidget.selectedLabelStyle != newWidget.selectedLabelStyle ||
+        oldWidget.unselectedLabelStyle != newWidget.unselectedLabelStyle ||
+        oldWidget.iconSize != newWidget.iconSize ||
+        oldWidget.dividerSettings?.thickness !=
+            newWidget.dividerSettings?.thickness) {
+      return true;
+    }
+    for (int i = 0; i < newWidget.tabs.length; i++) {
+      final a = oldWidget.tabs[i];
+      final b = newWidget.tabs[i];
+      if (a.label != b.label ||
+          a.id != b.id ||
+          _iconsMayDiffer(a.icon, b.icon)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @override
@@ -561,8 +583,13 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       // remeasure frame and the epoch-snap in [_measureTabs] lands it on
       // the new geometry with no travel.
       _initKeys();
-    } else if (_tabsContentChanged(oldWidget.tabs, widget.tabs)) {
-      _initKeys(onlyIfChanged: true);
+    } else if (oldWidget.isScrollable == widget.isScrollable &&
+        _tabsMayNeedRemeasure(oldWidget, widget)) {
+      // Constant-length content/style changes remeasure in place without
+      // reallocating GlobalKeys so stateful children keep their elements.
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _measureTabs(onlyIfChanged: true),
+      );
     }
   }
 
@@ -900,24 +927,25 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       _handleDragCancel();
       return;
     }
+    if (widget.tabs.isEmpty) {
+      _handleDragCancel();
+      return;
+    }
     final box = context.findRenderObject() as RenderBox?;
     final double width = box?.size.width ?? 1.0;
-    final double velocityX = details.velocity.pixelsPerSecond.dx;
+    final double rawVelocityX = details.velocity.pixelsPerSecond.dx;
     int targetTabIndex;
 
     if (widget.isScrollable) {
-      if (_tabOffsets.isEmpty || _tabWidths.isEmpty) {
+      if (_tabOffsets.length != widget.tabs.length ||
+          _tabWidths.length != widget.tabs.length) {
         _handleDragCancel();
         return;
       }
-      // Scrollable mode: find closest tab by raw pixel offset, then
-      // apply a velocity override if the user flicked hard enough.
-      // (computeTargetIndex works in normalised 0–1 space; pixel-space
-      // nearest-tab search is intentionally kept here.)
-      final maxMeasuredIndex = (_tabOffsets.length < widget.tabs.length
-              ? _tabOffsets.length
-              : widget.tabs.length) -
-          1;
+      // Scrollable mode operates in un-mirrored physical LTR pixel space
+      // (_handleDragUpdate adds details.delta.dx and _tabOffsets increases
+      // with index), so keep velocity un-negated here.
+      final maxMeasuredIndex = widget.tabs.length - 1;
       targetTabIndex = (widget.selectedIndex ?? 0).clamp(0, maxMeasuredIndex);
       double minDistance = double.infinity;
       for (int i = 0; i <= maxMeasuredIndex; i++) {
@@ -930,7 +958,7 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       // Fling override: normalise velocity to 0–1 relative units and
       // delegate to the shared utility so both branches share the same
       // at-least-one-tab guarantee.
-      final double relativeVelocity = width > 0 ? velocityX / width : 0.0;
+      final double relativeVelocity = width > 0 ? rawVelocityX / width : 0.0;
       if (relativeVelocity.abs() > 0.5) {
         targetTabIndex =
             (relativeVelocity > 0 ? targetTabIndex + 1 : targetTabIndex - 1)
@@ -940,7 +968,10 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       // Fixed mode: delegate entirely to DraggableIndicatorPhysics so this
       // widget no longer duplicates the snapping math used by the rest of
       // the package. Velocity is normalised from px/s → 0–1 relative units
-      // to match computeTargetIndex's coordinate contract.
+      // to match computeTargetIndex's coordinate contract, and negated under
+      // RTL where index 0 is on the right.
+      final bool isRtl = Directionality.of(context) == TextDirection.rtl;
+      final double velocityX = isRtl ? -rawVelocityX : rawVelocityX;
       final double currentRelativeX = (_xAlign + 1) / 2;
       final double relativeVelocity = width > 0 ? velocityX / width : 0.0;
       final double itemWidth = 1.0 / widget.tabs.length;
@@ -992,18 +1023,17 @@ class ScrollableSegmentContentState extends State<ScrollableSegmentContent>
       _isDown = false;
       if (!widget.isScrollable) {
         _xAlign = _computeXAlignmentForTab(widget.selectedIndex);
+      } else if (!_morphing && !_morphSettling) {
+        final selIdx = widget.selectedIndex;
+        if (selIdx != null &&
+            selIdx >= 0 &&
+            selIdx < _tabOffsets.length &&
+            selIdx < _tabWidths.length) {
+          _indOffsetSpring.setValue(_tabOffsets[selIdx]);
+          _indWidthSpring.animateTo(_tabWidths[selIdx]);
+        }
       }
     });
-    if (widget.isScrollable) {
-      final selIdx = widget.selectedIndex;
-      if (selIdx != null &&
-          selIdx >= 0 &&
-          selIdx < _tabOffsets.length &&
-          selIdx < _tabWidths.length) {
-        _indOffsetSpring.setValue(_tabOffsets[selIdx]);
-        _indWidthSpring.animateTo(_tabWidths[selIdx]);
-      }
-    }
   }
 
   void _onTabTap(int index) {
