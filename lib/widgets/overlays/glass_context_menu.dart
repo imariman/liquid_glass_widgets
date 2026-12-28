@@ -101,6 +101,31 @@ List<String>? _mergeFontFamilyFallback(
   };
 }
 
+final String? _kDefaultCupertinoFontFamily =
+    const CupertinoTextThemeData().textStyle.fontFamily;
+
+/// Returns [themeTextStyle.fontFamily] only when the app or subtree explicitly
+/// overrode Cupertino's SDK default font family (`'CupertinoSystemText'`), so
+/// `MaterialApp` themes can fall through to ambient [DefaultTextStyle] while
+/// explicit `CupertinoTheme` overrides still take precedence.
+String? _explicitCupertinoFontFamily(TextStyle themeTextStyle) {
+  final family = themeTextStyle.fontFamily;
+  if (family == null || family == _kDefaultCupertinoFontFamily) return null;
+  return family;
+}
+
+/// Returns [style.fontFamily] unless [style] is `WidgetsApp`'s yellow-underlined
+/// `'monospace'` error fallback style (which appears when no `Material` or
+/// `CupertinoPageScaffold` ancestor provides a real [DefaultTextStyle]).
+String? _validAmbientFontFamily(TextStyle style) {
+  if (style.fontFamily == 'monospace' &&
+      style.decoration == TextDecoration.underline &&
+      style.decorationColor == const Color(0xffffff00)) {
+    return null;
+  }
+  return style.fontFamily;
+}
+
 bool _stringListsEqual(List<String>? a, List<String>? b) {
   if (identical(a, b)) return true;
   if (a == null || b == null || a.length != b.length) return false;
@@ -139,6 +164,14 @@ class _GlassContextMenuScope extends InheritedWidget {
 
 class _GlassContextMenuActionState extends State<GlassContextMenuAction>
     with GlassInteractionStateMixin {
+  ModalRoute<dynamic>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
   void _handleTap(BuildContext context) {
     if (!widget.enabled) return;
     final scope = _GlassContextMenuScope.readOf(context);
@@ -147,7 +180,7 @@ class _GlassContextMenuActionState extends State<GlassContextMenuAction>
       scope.selectAction(widget.onPressed, triggerHaptic: true);
       return;
     }
-    final route = ModalRoute.of(context);
+    final route = _route;
     if (route != null && (!route.isCurrent || !route.isActive)) return;
     HapticFeedback.selectionClick();
     if (route != null && route.isCurrent && route.isActive) {
@@ -166,6 +199,8 @@ class _GlassContextMenuActionState extends State<GlassContextMenuAction>
     final isDark = GlassTheme.brightnessOf(context) == Brightness.dark;
     final themeTextStyle = theme.textTheme.textStyle;
     final ambientTextStyle = DefaultTextStyle.of(context).style;
+    final explicitCupertinoFont = _explicitCupertinoFontFamily(themeTextStyle);
+    final validAmbientFont = _validAmbientFontFamily(ambientTextStyle);
     final List<String>? fontFamilyFallback = _mergeFontFamilyFallback(
       themeTextStyle.fontFamilyFallback,
       _mergeFontFamilyFallback(
@@ -245,9 +280,10 @@ class _GlassContextMenuActionState extends State<GlassContextMenuAction>
                         fontWeight: FontWeight.w400,
                         letterSpacing: -0.3,
                         decoration: TextDecoration.none,
-                        fontFamily: themeTextStyle.fontFamily ??
+                        fontFamily: explicitCupertinoFont ??
                             scope?.fontFamily ??
-                            ambientTextStyle.fontFamily,
+                            validAmbientFont ??
+                            themeTextStyle.fontFamily,
                         fontFamilyFallback: fontFamilyFallback,
                       ),
                       maxLines: 1,
@@ -554,22 +590,17 @@ class _GlassContextMenuState extends State<GlassContextMenu> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.actions.isEmpty) {
-      return widget.child;
-    }
-
+    final isEnabled = widget.enabled && widget.actions.isNotEmpty;
     final recognizerDuration = _recognizerDuration;
 
     return RawGestureDetector(
-      behavior: widget.enabled
-          ? HitTestBehavior.opaque
-          : HitTestBehavior.deferToChild,
+      behavior:
+          isEnabled ? HitTestBehavior.opaque : HitTestBehavior.deferToChild,
       semantics: _ContextMenuSemanticsGestureDelegate(
-        onLongPress: widget.enabled
-            ? () => _openContextMenu(isInteractive: false)
-            : null,
+        onLongPress:
+            isEnabled ? () => _openContextMenu(isInteractive: false) : null,
       ),
-      gestures: widget.enabled
+      gestures: isEnabled
           ? {
               _ContextMenuLongPressRecognizer:
                   GestureRecognizerFactoryWithHandlers<
@@ -651,7 +682,7 @@ Future<T?> showGlassContextMenu<T>({
     to: navigator.context,
   );
   final ambientTextStyle = DefaultTextStyle.of(context).style;
-  final capturedFontFamily = ambientTextStyle.fontFamily;
+  final capturedFontFamily = _validAmbientFontFamily(ambientTextStyle);
   final capturedFontFamilyFallback = ambientTextStyle.fontFamilyFallback;
   final capturedReduceMotion = GlassAccessibilityData.of(context).reduceMotion;
   return navigator.push<T>(
@@ -897,6 +928,21 @@ class _GlassContextMenuRoute<T> extends PopupRoute<T> {
   }
 
   @override
+  void didChangeNext(Route<dynamic>? nextRoute) {
+    super.didChangeNext(nextRoute);
+    if (nextRoute != null && !_isCommitted && !_hasDismissed) {
+      _commitTimer?.cancel();
+      _commitTimer = null;
+      _hasDismissed = true;
+      scheduleMicrotask(() {
+        if (isActive && (navigator?.mounted ?? false)) {
+          navigator?.removeRoute(this);
+        }
+      });
+    }
+  }
+
+  @override
   bool didPop(T? result) {
     _hasDismissed = true;
     _commitTimer?.cancel();
@@ -1017,7 +1063,14 @@ class _GlassContextMenuRouteStaticState
   int? _hoveredIndex;
   bool _hasTriggered = false;
   bool _hasDismissed = false;
+  ModalRoute<dynamic>? _route;
   final GlassMenuGlideRegistry _glideRegistry = GlassMenuGlideRegistry();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
 
   bool get _canInteract {
     if (!mounted || _hasTriggered || _hasDismissed) return false;
@@ -1050,11 +1103,11 @@ class _GlassContextMenuRouteStaticState
       }
       return;
     }
-    final modalRoute = ModalRoute.of(context);
+    final modalRoute = _route;
     if (modalRoute != null && (!modalRoute.isCurrent || !modalRoute.isActive)) {
       return;
     }
-    final navigator = Navigator.maybeOf(context, rootNavigator: true);
+    final navigator = modalRoute?.navigator;
     if (navigator != null && navigator.canPop()) {
       _hasDismissed = true;
       _clearHoverState();
@@ -1171,6 +1224,9 @@ class _GlassContextMenuRouteStaticState
     } else if (event is PointerUpEvent) {
       if (route != null && !route.isCommitted) {
         route.cancelInteractive();
+        return;
+      }
+      if (_glideRegistry.pointerUpHandled || _glideRegistry.tapHandled) {
         return;
       }
       updateGlidePosition(event.position);
@@ -1509,10 +1565,14 @@ class _GlassContextMenuRouteStaticState
         GlassAccessibilityData.of(context).reduceMotion;
 
     final cupertinoTextStyle = CupertinoTheme.of(context).textTheme.textStyle;
+    final explicitCupertinoFont =
+        _explicitCupertinoFontFamily(cupertinoTextStyle);
     final routeTextStyle = cupertinoTextStyle.copyWith(
       color: CupertinoColors.label.resolveFrom(context),
       decoration: TextDecoration.none,
-      fontFamily: widget.capturedFontFamily ?? cupertinoTextStyle.fontFamily,
+      fontFamily: explicitCupertinoFont ??
+          widget.capturedFontFamily ??
+          cupertinoTextStyle.fontFamily,
       fontFamilyFallback: _mergeFontFamilyFallback(
         cupertinoTextStyle.fontFamilyFallback,
         widget.capturedFontFamilyFallback,
@@ -1633,7 +1693,9 @@ class _GlassContextMenuRouteStaticState
             rowScale = catchScale;
             previewScale = lerpDouble(
                   1.0,
-                  widget.targetRect.width / previewWidth,
+                  previewWidth > 0
+                      ? widget.targetRect.width / previewWidth
+                      : 1.0,
                   u,
                 )! *
                 catchScale;
@@ -1682,7 +1744,7 @@ class _GlassContextMenuRouteStaticState
                 ? _kLiftScale
                 : lerpDouble(_kLiftScale, 1.0, m)!;
             previewScale = lerpDouble(
-              liftedRowRect.width / previewWidth,
+              previewWidth > 0 ? liftedRowRect.width / previewWidth : 1.0,
               1.0,
               m,
             )!;
@@ -1775,7 +1837,8 @@ class _GlassContextMenuRouteStaticState
                         KeyedSubtree(
                           key: _platterMeasureKey,
                           child: SizedBox(
-                            width: widget.menuWidth,
+                            width: widget.menuWidth
+                                .clamp(minContentWidth, maxContentWidth),
                             child: buildPlatter(isMeasurement: true),
                           ),
                         ),
